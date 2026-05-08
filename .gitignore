@@ -1,0 +1,47 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+env/
+venv/
+.venv/
+
+# Jupyter Notebook
+.ipynb_checkpoints/
+
+# VS Code
+.vscode/
+
+# PyTorch model files
+*.pth
+*.pt
+
+# Dataset files
+data/
+UCI HAR Dataset/
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Build files
+build/
+dist/
+
+# Results and outputs
+results/
+outputs/
+
+# TensorBoard
+runs/
+
+# Environment variables
+.env
