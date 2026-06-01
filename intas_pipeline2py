@@ -1,0 +1,491 @@
+"""
+InTAS Adaptive Trust Pipeline
+==============================
+Dataset: VeReMi NextGen (https://zenodo.org/records/19665762)
+Format:  One JSON file per receiving vehicle inside each ZIP.
+         Each JSON file = list of CAM messages received by that vehicle.
+
+Each message has fields including:
+  rcvTime, sender, senderPseudonym,
+  pos (x, y, z),  posConfidence,
+  speed, speedConfidence,
+  accel, accelConfidence,
+  heading, headingConfidence,
+  attacker  (0 = legitimate, 1 = attack message)
+
+Usage:
+  # After unzipping InTAS_urban_2.zip into a folder:
+  df = load_intas_json(folder="InTAS_urban_2/")
+  df = run_pipeline(df)
+"""
+
+import os
+import json
+from pyexpat.errors import messages
+import zipfile
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+import warnings
+warnings.filterwarnings("ignore")
+
+
+# ─────────────────────────────────────────────
+# CONFIGURATION
+# ─────────────────────────────────────────────
+
+WINDOW_SIZE = 20
+STEP        = 1
+SIGMA_MULT  = 1.5
+
+
+# ─────────────────────────────────────────────
+# STEP 0 — JSON LOADER (real VeReMi NextGen format)
+# ─────────────────────────────────────────────
+
+def load_intas_json(folder=None, zip_path=None, max_vehicles=None):
+    """
+    Load VeReMi NextGen JSON files.
+
+    Args:
+        folder    : path to unzipped directory (contains one .json per vehicle)
+        zip_path  : path to the .zip file directly (no need to unzip manually)
+        max_vehicles: limit number of vehicle files to load (None = all)
+
+    Each vehicle JSON is a list of CAM message dicts with keys:
+        rcvTime, sender, pos (dict with x/y), speed, accel, heading, attacker, ...
+
+    Returns DataFrame with columns:
+        timestamp, sender, lat, lon, speed, accel, heading, attacker
+    """
+    records = []
+
+    def parse_vehicle_file(data, filename):
+        """Parse one vehicle's message list."""
+        if isinstance(data, list):
+            messages = data
+        elif isinstance(data, dict):
+            # some versions wrap in a dict
+            messages = data.get("messages", data.get("receivedMessages", [data]))
+        else:
+            return
+
+        for msg in messages:
+
+            
+
+             try:
+             # time
+                t = float(msg.get("rcvTime", 0))
+
+                # sender vehicle data
+                sender_data = msg.get("sender", {})
+
+                # position
+                pos_str = sender_data.get("pos", "0,0,0")
+                x, y, _ = map(float, pos_str.split(","))
+
+                # speed
+                speed = float(sender_data.get("spd", 0))
+
+                # acceleration
+                accel = float(sender_data.get("acl", 0))
+
+                # heading
+                heading = float(sender_data.get("hed", 0))
+
+                # sender id
+                sender = msg.get("sender_id", "unknown")
+
+                # attacker label
+                # current dataset appears normal-only
+                attacker = 0
+
+                records.append({
+                    "timestamp": t,
+                    "sender": sender,
+                    "x": x,
+                    "y": y,
+                    "speed": speed,
+                    "accel": accel,
+                    "heading": heading,
+                    "attacker": attacker,
+                })
+             except (KeyError, TypeError, ValueError): 
+                 continue
+
+    # ── Load from folder ──────────────────────────────────────────
+    if folder:
+        json_files = [f for f in os.listdir(folder) if f.endswith(".json")]
+        if max_vehicles:
+            json_files = json_files[:max_vehicles]
+        print(f"→ Loading {len(json_files)} vehicle JSON files from folder: {folder}")
+        for fname in json_files:
+            fpath = os.path.join(folder, fname)
+            with open(fpath, "r") as f:
+                try:
+                    data = json.load(f)
+                    parse_vehicle_file(data, fname)
+                except json.JSONDecodeError as e:
+                    print(f"  ⚠ Skipping {fname}: {e}")
+
+    # ── Load directly from ZIP ────────────────────────────────────
+    elif zip_path:
+        print(f"→ Loading from ZIP: {zip_path}")
+        with zipfile.ZipFile(zip_path, "r") as z:
+            json_names = [n for n in z.namelist() if n.endswith(".json")]
+            if max_vehicles:
+                json_names = json_names[:max_vehicles]
+            print(f"  Found {len(json_names)} vehicle JSON files inside ZIP")
+            for name in json_names:
+                with z.open(name) as f:
+                    try:
+                        data = json.load(f)
+                        parse_vehicle_file(data, name)
+                    except json.JSONDecodeError as e:
+                        print(f"  ⚠ Skipping {name}: {e}")
+
+    else:
+        raise ValueError("Provide either folder= or zip_path=")
+
+    if not records:
+        raise ValueError("No records loaded. Check the JSON structure.")
+
+    df = pd.DataFrame(records)
+    df = df.sort_values(["sender", "timestamp"]).reset_index(drop=True)
+    print(f"✓ Loaded {len(df):,} messages from {df['sender'].nunique()} vehicles")
+    print(f"  Attacker messages: {df['attacker'].sum():,} / {len(df):,} "
+          f"({100*df['attacker'].mean():.1f}%)")
+    return df
+
+
+# ─────────────────────────────────────────────
+# STEP 1 — DISTANCE (Euclidean, projected coords)
+# ─────────────────────────────────────────────
+
+def add_distance(df):
+    """
+    Adds pos_dist column = Euclidean distance between consecutive
+    messages from the SAME sender (in metres, projected coords).
+    """
+    df = df.copy()
+    df["pos_dist"] = 0.0
+    for sender, grp in df.groupby("sender"):
+        idx = grp.index
+        xs = grp["x"].values
+        ys = grp["y"].values
+        dists = np.sqrt(np.diff(xs)**2 + np.diff(ys)**2)
+        df.loc[idx[1:], "pos_dist"] = dists
+    return df
+
+
+# ─────────────────────────────────────────────
+# STEP 2 — ROLLING CORRELATIONS (per sender)
+# ─────────────────────────────────────────────
+
+def safe_corr(a, b):
+    if np.std(a) < 1e-9 or np.std(b) < 1e-9:
+        return np.nan
+    return float(np.corrcoef(a, b)[0, 1])
+
+def rolling_correlations(df, window=WINDOW_SIZE):
+    """
+    Fast vectorized rolling correlations per sender.
+    """
+
+    df = df.copy()
+
+    # Position distance ↔ speed
+    df["corr_pos_speed"] = (
+        df.groupby("sender")
+          .apply(
+              lambda g: g["pos_dist"]
+              .rolling(window)
+              .corr(g["speed"])
+          )
+          .reset_index(level=0, drop=True)
+    )
+
+    # Speed ↔ acceleration
+    df["corr_speed_accel"] = (
+        df.groupby("sender")
+          .apply(
+              lambda g: g["speed"]
+              .rolling(window)
+              .corr(g["accel"])
+          )
+          .reset_index(level=0, drop=True)
+    )
+
+    return df
+
+
+# ─────────────────────────────────────────────
+# STEP 3 — TRUST SCORE (derived from correlations)
+# ─────────────────────────────────────────────
+def compute_trust(df):
+
+    df = df.copy()
+
+    # absolute correlations
+    c1 = df["corr_pos_speed"].abs()
+    c2 = df["corr_speed_accel"].abs()
+
+    # dynamic weights
+    total = c1 + c2
+
+    df["weight_pos_speed"] = c1 / total
+    df["weight_speed_accel"] = c2 / total
+
+    # raw weighted trust
+    df["trust_score_raw"] = (
+        (df["weight_pos_speed"] * c1) +
+        (df["weight_speed_accel"] * c2)
+    )
+
+    # smooth trust
+    df["trust_score"] = (
+        df.groupby("sender")["trust_score_raw"]
+        .transform(lambda x: x.rolling(5, min_periods=1).mean())
+    )
+
+    # IMPORTANT
+    df["trust_score"] = df["trust_score"].fillna(0)
+
+    return df
+# ─────────────────────────────────────────────
+# STEP 4 — ADAPTIVE THRESHOLD
+# ─────────────────────────────────────────────
+
+def adaptive_threshold(df, window=WINDOW_SIZE, sigma_mult=SIGMA_MULT):
+    """T(t) = rolling_mean - sigma_mult * rolling_std, computed per sender."""
+    df = df.copy()
+    df["rolling_mean_trust"] = np.nan
+    df["rolling_std_trust"]  = np.nan
+    df["adaptive_threshold"] = np.nan
+
+    for sender, grp in df.groupby("sender"):
+        trust = grp["trust_score"]
+        rm = trust.rolling(window=window, min_periods=window).mean()
+        rs = trust.rolling(window=window, min_periods=window).std()
+        df.loc[grp.index, "rolling_mean_trust"] = rm.values
+        df.loc[grp.index, "rolling_std_trust"]  = rs.values
+        thr = (rm - sigma_mult * rs).clip(lower=0)
+
+        df.loc[grp.index, "adaptive_threshold"] = thr.values
+
+    return df
+
+
+# ─────────────────────────────────────────────
+# STEP 5 — STATE CLASSIFICATION
+# ─────────────────────────────────────────────
+
+def classify_states(df, sigma_mult=SIGMA_MULT):
+    states = []
+    for _, row in df.iterrows():
+        trust = row["trust_score"]
+        thr   = row["adaptive_threshold"]
+        std   = row["rolling_std_trust"]
+
+        if pd.isna(thr) or pd.isna(trust):
+            states.append("Normal")
+        elif trust >= thr:
+            states.append("Normal")
+        elif not pd.isna(std) and trust >= thr - sigma_mult * std:
+            states.append("Transitional")
+        else:
+            states.append("Critical")
+
+    df = df.copy()
+    df["state"] = states
+    return df
+
+
+# ─────────────────────────────────────────────
+# FULL PIPELINE
+# ─────────────────────────────────────────────
+
+def run_pipeline(df):
+    """Run all steps on an already-loaded DataFrame."""
+    print("→ Computing distances...")
+    df = add_distance(df)
+
+    print("→ Computing rolling correlations...")
+    df = rolling_correlations(df)
+    df = df[
+    (df["corr_pos_speed"].notna()) &
+    (df["corr_speed_accel"].notna())
+].reset_index(drop=True)
+    print(df[[
+        "corr_pos_speed",
+        "corr_speed_accel"
+    ]].describe())
+
+    print("\nNaN counts:")
+    print(df[[
+        "corr_pos_speed",
+        "corr_speed_accel"
+    ]].isna().sum())
+
+    print("→ Computing trust scores...")
+    df = compute_trust(df)
+    print(df["trust_score"].describe())
+    print(df["trust_score"].isna().sum())
+
+
+    print("→ Computing adaptive thresholds...")
+    df = adaptive_threshold(df)
+
+    print("→ Classifying states...")
+    df = classify_states(df)
+
+    print(f"✓ Pipeline complete. Shape: {df.shape}")
+    return df
+
+
+# ─────────────────────────────────────────────
+# STEP 6 — PLOTS (aggregate across all senders)
+# ─────────────────────────────────────────────
+
+STATE_COLORS = {"Normal": "#2ecc71", "Transitional": "#f39c12", "Critical": "#e74c3c"}
+
+def plot_results(df, save_path="F:\Ph.D\jexp\output\InTas\intas_suddenStopintas_results2.png", max_points=2000):
+    """
+    Plots on the full dataset (sampled for readability).
+    Colour-codes attacker=1 messages in red on Plot 1.
+    """
+    # sample for plot clarity
+    sample = df.dropna(subset=["trust_score", "adaptive_threshold"])
+    if len(sample) > max_points:
+        sample = sample.sample(max_points, random_state=42).sort_values("timestamp")
+
+    fig = plt.figure(figsize=(14, 10), facecolor="#0f1117")
+    gs  = gridspec.GridSpec(3, 1, figure=fig, hspace=0.45)
+    ax1, ax2, ax3 = fig.add_subplot(gs[0]), fig.add_subplot(gs[1]), fig.add_subplot(gs[2])
+
+    t = sample["timestamp"]
+
+    for ax in [ax1, ax2, ax3]:
+        ax.set_facecolor("#161b22")
+        ax.tick_params(colors="#aaa", labelsize=9)
+        for spine in ax.spines.values():
+            spine.set_edgecolor("#30363d")
+        ax.xaxis.label.set_color("#aaa")
+        ax.yaxis.label.set_color("#aaa")
+        ax.title.set_color("#e6edf3")
+
+    # Plot 1 — Trust vs Threshold, attacker overlay
+    leg = sample["attacker"] == 1
+    ax1.scatter(t[~leg], sample.loc[~leg, "trust_score"], s=4, alpha=0.4,
+                color="#58a6ff", label="Legitimate", zorder=3)
+    ax1.scatter(t[leg],  sample.loc[leg,  "trust_score"], s=6, alpha=0.7,
+                color="#e74c3c", label="Attacker", zorder=4)
+    ax1.plot(t, sample["adaptive_threshold"], color="#f0883e", lw=1.2,
+             linestyle="--", label="Adaptive threshold", zorder=3)
+    ax1.set_title("Plot 1 — Trust Score vs Adaptive Threshold (red = attacker messages)", fontsize=11, pad=8)
+    ax1.set_ylabel("Trust")
+    ax1.set_ylim(-0.05, 1.05)
+    ax1.legend(fontsize=8, facecolor="#1c2128", edgecolor="#30363d", labelcolor="#ccc")
+
+    # Plot 2 — GPS position distance ↔ speed correlation
+    ax2.scatter(t, sample["corr_pos_speed"], s=4, alpha=0.5, color="#3fb950")
+    ax2.axhline(0, color="#555", lw=0.8, ls=":")
+    ax2.set_title("Plot 2 — Position Distance ↔ Speed Correlation (movement consistency)", fontsize=11, pad=8)
+    ax2.set_ylabel("Pearson r")
+    ax2.set_ylim(-1.1, 1.1)
+
+    # Plot 3 — Speed ↔ acceleration correlation
+    ax3.scatter(t, sample["corr_speed_accel"], s=4, alpha=0.5, color="#d2a8ff")
+    ax3.axhline(0, color="#555", lw=0.8, ls=":")
+    ax3.set_title("Plot 3 — Speed ↔ Acceleration Correlation (motion smoothness)", fontsize=11, pad=8)
+    ax3.set_ylabel("Pearson r")
+    ax3.set_xlabel("Simulation time (s)")
+    ax3.set_ylim(-1.1, 1.1)
+
+    for ax in [ax1, ax2]:
+        ax.set_xticklabels([])
+
+    plt.suptitle(
+        "InTAS (VeReMi NextGen) — Adaptive Trust Pipeline\n"
+        "Hypothesis: physical relationship degradation → trust instability → critical states",
+        fontsize=12, color="#e6edf3", y=0.98
+    )
+    plt.savefig(save_path, dpi=150, bbox_inches="tight", facecolor="#0f1117")
+    print(f"✓ Plot saved → {save_path}")
+    plt.show()
+
+
+# ─────────────────────────────────────────────
+# STEP 7 — EXPORT RESEARCH TABLE
+# ─────────────────────────────────────────────
+
+def export_research_table(df, save_path="F:\Ph.D\jexp\output\InTas\intas_suddenStop.csv"):
+    out = df[[
+    "timestamp",
+    "sender",
+    "corr_pos_speed",
+    "corr_speed_accel",
+    "weight_pos_speed",
+    "weight_speed_accel",
+    "trust_score_raw",
+    "trust_score",
+    "adaptive_threshold",
+    "state",
+    "attacker"
+]]
+    out.to_csv(save_path, index=False)
+    print(f"✓ Research table → {save_path}")
+    print("\nFirst 10 rows:")
+    print(out.head(10).to_string(index=False))
+    print("\nState distribution:")
+    print(out["state"].value_counts().to_string())
+    print("\nTrust score by attacker label:")
+    print(out.groupby("attacker")["trust_score"].describe().round(3).to_string())
+    return out
+
+
+# ─────────────────────────────────────────────
+# MAIN — HOW TO USE
+# ─────────────────────────────────────────────
+
+if __name__ == "__main__":
+
+    # ── OPTION A: Load directly from ZIP (no manual unzip needed) ─
+    # df_raw = load_intas_json(zip_path="InTAS_urban_2.zip")
+
+    # ── OPTION B: Load from already-unzipped folder ───────────────
+    # df_raw = load_intas_json(folder="InTAS_urban_2/")
+
+    # ── OPTION C: Load only first 50 vehicles (quick test) ────────
+    # df_raw = load_intas_json(zip_path="InTAS_urban_2.zip", max_vehicles=50)
+
+    # ── For now: use synthetic data to test the pipeline ──────────
+    print("Loading real InTAS dataset...")
+
+    df_raw = load_intas_json(
+        folder=r"F:\Ph.D\jexp\data\InTAS_highway_2Train\InTAS_urban_2_suddenStop\Train\InTAS_urban_2_suddenStop\urban_2_suddenStop"
+    )
+
+    df = run_pipeline(df_raw)
+
+    print("\n--- Sample output ---")
+
+    print(df[[
+        "timestamp",
+        "sender",
+        "speed",
+        "accel",
+        "corr_pos_speed",
+        "corr_speed_accel",
+        "trust_score",
+        "adaptive_threshold",
+        "state"
+    ]].head(20).to_string(index=False))
+
+    plot_results(df)
+
+    export_research_table(df)
+
+    

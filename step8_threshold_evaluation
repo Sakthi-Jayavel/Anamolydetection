@@ -1,0 +1,66 @@
+import numpy as np
+from sklearn.metrics import precision_score, recall_score, f1_score, roc_auc_score
+
+# =========================
+# LOAD RESULTS
+# =========================
+y_true = np.load("y_true.npy")      # ground truth labels
+y_scores = np.load("y_pred.npy")    # model probabilities or anomaly scores
+
+# =========================
+# THRESHOLD RANGE
+# =========================
+thresholds = np.linspace(0.0, 1.0, 101)
+
+best_f1 = -1
+best_threshold = 0
+best_metrics = {}
+
+print("\n===== ADAPTIVE THRESHOLD EVALUATION =====\n")
+
+# =========================
+# EVALUATION LOOP
+# =========================
+for t in thresholds:
+
+    y_pred = (y_scores >= t).astype(int)
+
+    # avoid edge case (all zeros or ones)
+    if len(np.unique(y_pred)) < 2:
+        continue
+
+    precision = precision_score(y_true, y_pred, zero_division=0)
+    recall = recall_score(y_true, y_pred, zero_division=0)
+    f1 = f1_score(y_true, y_pred, zero_division=0)
+
+    # track best F1
+    if f1 > best_f1:
+        best_f1 = f1
+        best_threshold = t
+        best_metrics = {
+            "precision": precision,
+            "recall": recall,
+            "f1": f1
+        }
+
+    print(f"Threshold: {t:.2f} | P: {precision:.3f} | R: {recall:.3f} | F1: {f1:.3f}")
+
+# =========================
+# FINAL RESULT
+# =========================
+print("\n===== BEST THRESHOLD RESULT =====")
+print("Best Threshold:", best_threshold)
+print("Precision:", best_metrics["precision"])
+print("Recall   :", best_metrics["recall"])
+print("F1-score :", best_metrics["f1"])
+
+# =========================
+# ROC-AUC (independent of threshold)
+# =========================
+roc = roc_auc_score(y_true, y_scores)
+print("\nROC-AUC:", roc)
+
+# =========================
+# SAVE BEST THRESHOLD
+# =========================
+np.save("best_threshold.npy", np.array([best_threshold]))

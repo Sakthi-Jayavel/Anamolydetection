@@ -38,10 +38,20 @@ dist/
 
 # Results and outputs
 results/
-outputs/
+output/
+outputs/InTas
 
 # TensorBoard
 runs/
 
 # Environment variables
 .env
+# Keep datasets
+data/
+
+# Ignore generated files
+*.npy
+*.pth
+*.pt
+*.joblib
+*.pkl
